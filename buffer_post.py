@@ -259,6 +259,112 @@ def fetch_scheduled_posts(org_id: str, channel_id: str | None = None) -> list[di
     return [e["node"] for e in data.get("posts", {}).get("edges", [])]
 
 
+def fetch_post_by_id(post_id: str) -> dict | None:
+    """Look up a single post node by ID. Returns None if not found."""
+    data = graphql_request(
+        """
+        query GetPost($input: PostInput!) {
+            post(input: $input) {
+                id
+                text
+                status
+                dueAt
+                sentAt
+                channelId
+                tags { id name }
+                assets { id type mimeType source thumbnail }
+            }
+        }
+        """,
+        {"input": {"id": post_id}},
+    )
+    return data.get("post")
+
+
+def fetch_posts_filtered(
+    org_id: str,
+    *,
+    status: list[str] | None = None,
+    channel_id: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    sort: str | None = None,
+    limit: int | None = None,
+    fetch_all: bool = False,
+) -> list[dict]:
+    """Paginated posts query — returns full node dicts including assets."""
+    filt: dict = {}
+    if status:
+        filt["status"] = status
+    if channel_id:
+        filt["channelIds"] = [channel_id]
+    if start or end:
+        due_at: dict = {}
+        if start:
+            due_at["start"] = start
+        if end:
+            due_at["end"] = end
+        filt["dueAt"] = due_at
+
+    results: list[dict] = []
+    cursor: str | None = None
+    while True:
+        if fetch_all:
+            batch = 100
+        else:
+            remaining = (limit or 0) - len(results)
+            if remaining <= 0:
+                break
+            batch = min(remaining, 100)
+        variables: dict = {
+            "input": {"organizationId": org_id},
+            "first": batch,
+        }
+        if filt:
+            variables["input"]["filter"] = filt
+        if sort:
+            field, _, direction = sort.partition(":")
+            variables["input"]["sort"] = [{"field": field, "direction": direction or "desc"}]
+        if cursor:
+            variables["after"] = cursor
+
+        data = graphql_request(
+            """
+            query GetPosts($input: PostsInput!, $first: Int, $after: String) {
+                posts(input: $input, first: $first, after: $after) {
+                    edges {
+                        node {
+                            id
+                            text
+                            status
+                            dueAt
+                            sentAt
+                            channelId
+                            tags { name }
+                            assets { id type mimeType source thumbnail }
+                        }
+                    }
+                    pageInfo {
+                        hasNextPage
+                        endCursor
+                    }
+                }
+            }
+            """,
+            variables,
+        )
+        posts_data = data.get("posts", {})
+        edges = posts_data.get("edges", [])
+        results.extend(e["node"] for e in edges)
+        page_info = posts_data.get("pageInfo", {})
+        if not page_info.get("hasNextPage"):
+            break
+        cursor = page_info.get("endCursor")
+        if not cursor:
+            break
+    return results
+
+
 def compute_free_slots(
     posting_schedule: list[dict],
     scheduled_posts: list[dict],
@@ -387,6 +493,52 @@ def create_post(
     return data.get("createPost", {})
 
 
+def update_post(
+    post_id: str,
+    *,
+    text: str,
+    mode: str,
+    scheduling_type: str = "automatic",
+    due_at: str | None = None,
+    tag_ids: list[str] | None = None,
+    image_urls: list[str] | None = None,
+) -> dict:
+    """Edit an existing post via the editPost mutation.
+
+    Returns {'post': ...} on success, otherwise {'message': str} for any error variant.
+    """
+    input_obj: dict = {
+        "id": post_id,
+        "schedulingType": scheduling_type,
+        "mode": mode,
+        "text": text,
+    }
+    if due_at:
+        input_obj["dueAt"] = due_at
+    if tag_ids is not None:
+        input_obj["tagIds"] = tag_ids
+    if image_urls is not None:
+        input_obj["assets"] = [{"image": {"url": u}} for u in image_urls]
+
+    data = graphql_request(
+        """
+        mutation EditPost($input: EditPostInput!) {
+            editPost(input: $input) {
+                ... on PostActionSuccess { post { id text dueAt status } }
+                ... on NotFoundError { message }
+                ... on UnauthorizedError { message }
+                ... on UnexpectedError { message }
+                ... on InvalidInputError { message }
+                ... on LimitReachedError { message }
+                ... on RestProxyError { message code }
+            }
+        }
+        """,
+        {"input": input_obj},
+    )
+    return data.get("editPost", {})
+
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
@@ -474,24 +626,29 @@ def cmd_posts(args: argparse.Namespace) -> None:
     if args.channel:
         ch = resolve_channel(args.channel, channels)
         filt["channelIds"] = [ch["id"]]
-    if args.start:
-        filt["startDate"] = args.start
-    if args.end:
-        filt["endDate"] = args.end
+    if args.start or args.end:
+        due_at: dict = {}
+        if args.start:
+            due_at["start"] = args.start
+        if args.end:
+            due_at["end"] = args.end
+        filt["dueAt"] = due_at
 
     # Channel lookup for display
     ch_map = {c["id"]: c for c in channels}
 
-    limit = args.limit
+    fetch_all = getattr(args, "all", False)
+    limit = None if fetch_all else args.limit
     cursor = None
     shown = 0
     page = 1
     json_results: list[dict] = []
 
     while True:
+        batch = 100 if fetch_all else min(limit - shown, 100)
         variables: dict = {
             "input": {"organizationId": org_id},
-            "first": min(limit - shown, 100),
+            "first": batch,
         }
         if filt:
             variables["input"]["filter"] = filt
@@ -572,7 +729,7 @@ def cmd_posts(args: argparse.Namespace) -> None:
         has_next = page_info.get("hasNextPage", False)
         cursor = page_info.get("endCursor")
 
-        if not has_next or shown >= limit:
+        if not has_next or (limit is not None and shown >= limit):
             break
 
         # Prompt for next page (auto-continue when piped or --json)
@@ -726,6 +883,291 @@ def cmd_post(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _resolve_schedule(value: str) -> tuple[str, str | None]:
+    """Map --schedule input to (mode, dueAt). Exits on invalid ISO datetimes."""
+    low = value.lower()
+    if low == "next":
+        return "shareNext", None
+    if low == "now":
+        return "shareNow", None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        print(
+            f"Error: Invalid schedule value '{value}'.\n"
+            "Use 'next', 'now', or an ISO datetime (e.g. 2026-03-28T10:00:00Z).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return "customScheduled", dt.isoformat()
+
+
+def cmd_edit(args: argparse.Namespace) -> None:
+    existing = fetch_post_by_id(args.post_id)
+    if not existing:
+        print(f"Error: post {args.post_id} not found.", file=sys.stderr)
+        sys.exit(1)
+
+    # Text
+    if args.text:
+        new_text = args.text.strip()
+    elif args.text_file:
+        text_path = Path(args.text_file)
+        if not text_path.exists():
+            print(f"Error: Text file not found: {args.text_file}", file=sys.stderr)
+            sys.exit(1)
+        new_text = text_path.read_text().strip()
+    else:
+        new_text = existing.get("text") or ""
+    if not new_text:
+        print("Error: Post text is empty.", file=sys.stderr)
+        sys.exit(1)
+
+    # Scheduling
+    if args.schedule:
+        mode, due_at = _resolve_schedule(args.schedule)
+    else:
+        due_at = existing.get("dueAt")
+        mode = "customScheduled" if due_at else "addToQueue"
+
+    # Tags
+    if args.tags is not None:
+        if args.tags.strip() == "":
+            tag_ids: list[str] = []
+        else:
+            org_id = get_organization_id()
+            known = fetch_tags_from_posts(org_id)
+            tag_ids = resolve_tag_ids(args.tags, known)
+    else:
+        tag_ids = [t["id"] for t in (existing.get("tags") or []) if t.get("id")]
+
+    # Images
+    if args.no_images:
+        image_urls: list[str] = []
+    elif args.image:
+        image_urls = [upload_image(i) for i in args.image]
+    else:
+        image_urls = [a["source"] for a in (existing.get("assets") or []) if a.get("source")]
+
+    if args.dry_run:
+        preview = {
+            "post_id": args.post_id,
+            "mode": mode,
+            "dueAt": due_at,
+            "text": new_text[:120] + ("..." if len(new_text) > 120 else ""),
+            "tagIds": tag_ids,
+            "images": image_urls,
+        }
+        print(json_mod.dumps(preview, indent=2))
+        return
+
+    result = update_post(
+        args.post_id,
+        text=new_text,
+        mode=mode,
+        due_at=due_at,
+        tag_ids=tag_ids,
+        image_urls=image_urls,
+    )
+    if "post" in result:
+        post = result["post"]
+        sched = f" at {post['dueAt']}" if post.get("dueAt") else ""
+        print(f"[OK] Post {post['id']} updated{sched}")
+    elif "message" in result:
+        print(f"[FAIL] {result['message']}", file=sys.stderr)
+        sys.exit(1)
+    else:
+        print(f"[FAIL] Unexpected response: {result}", file=sys.stderr)
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# download
+# ---------------------------------------------------------------------------
+
+
+MIME_EXT_OVERRIDES = {"jpeg": "jpg"}
+
+
+def _ext_from_mime(mime: str) -> str:
+    if not mime or "/" not in mime:
+        return "bin"
+    sub = mime.split("/", 1)[1].lower()
+    return MIME_EXT_OVERRIDES.get(sub, sub)
+
+
+def _validate_filename_pattern(pattern: str) -> None:
+    if "hh" in pattern:
+        print(
+            "Error: --filename-pattern uses lowercase 'hh'. "
+            "Use uppercase 'HH' for hour and 'MM' for minute "
+            "(lowercase 'mm' means month).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def _apply_filename_pattern(pattern: str, post: dict) -> str:
+    ts = post.get("dueAt") or post.get("sentAt")
+    if not ts:
+        raise ValueError(f"post {post.get('id')} has no dueAt/sentAt for pattern substitution")
+    dt = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+    # Longest tokens first so 'yyyy' isn't shadowed by 'y', etc.
+    out = pattern
+    out = out.replace("yyyy", dt.strftime("%Y"))
+    out = out.replace("HH", dt.strftime("%H"))
+    out = out.replace("MM", dt.strftime("%M"))
+    out = out.replace("mm", dt.strftime("%m"))
+    out = out.replace("dd", dt.strftime("%d"))
+    out = out.replace("{id}", post.get("id", ""))
+    return out
+
+
+def _render_post_markdown(post: dict) -> str:
+    tag_names = [t.get("name", "") for t in (post.get("tags") or []) if t.get("name")]
+    tags_yaml = "[" + ", ".join(tag_names) + "]"
+    fm = (
+        "---\n"
+        f"id: {post.get('id', '')}\n"
+        f"dueAt: {post.get('dueAt', '') or ''}\n"
+        f"sentAt: {post.get('sentAt', '') or ''}\n"
+        f"status: {post.get('status', '')}\n"
+        f"channelId: {post.get('channelId', '')}\n"
+        f"tags: {tags_yaml}\n"
+        "---\n\n"
+    )
+    return fm + (post.get("text") or "")
+
+
+def cmd_download(args: argparse.Namespace) -> None:
+    _validate_filename_pattern(args.filename_pattern)
+
+    org_id = get_organization_id()
+    channels = fetch_channels(org_id)
+    ch_id = resolve_channel(args.channel, channels)["id"] if args.channel else None
+    status = [s.strip() for s in args.status.split(",")] if args.status else None
+
+    posts = fetch_posts_filtered(
+        org_id,
+        status=status,
+        channel_id=ch_id,
+        start=args.start,
+        end=args.end,
+        sort=args.sort,
+        limit=None if args.all else args.limit,
+        fetch_all=args.all,
+    )
+    if not posts:
+        print("[]" if args.json else "No posts found.")
+        return
+
+    out_dir = Path(args.output_folder)
+    plan_rows: list[dict] = []
+    for p in posts:
+        stem = _apply_filename_pattern(args.filename_pattern, p)
+        md_path = out_dir / f"{stem}.md"
+        image_jobs: list[tuple[str, Path]] = []
+        if args.include_images:
+            assets = [a for a in (p.get("assets") or []) if a.get("source")]
+            for idx, a in enumerate(assets):
+                ext = _ext_from_mime(a.get("mimeType") or "")
+                suffix = "" if idx == 0 else f"_{idx + 1}"
+                image_jobs.append((a["source"], out_dir / f"{stem}{suffix}.{ext}"))
+        plan_rows.append({
+            "post": p,
+            "md_path": md_path,
+            "image_jobs": image_jobs,
+        })
+
+    n_total = len(plan_rows)
+    n_img_total = sum(len(r["image_jobs"]) for r in plan_rows)
+
+    # Pre-compute skip flags so dry-run and execute agree
+    for r in plan_rows:
+        r["md_exists"] = r["md_path"].exists()
+        r["image_exists"] = [ipath.exists() for _, ipath in r["image_jobs"]]
+
+    if args.json:
+        json_out = [{
+            "post_id": r["post"]["id"],
+            "dueAt": r["post"].get("dueAt"),
+            "md_path": str(r["md_path"]),
+            "md_exists": r["md_exists"],
+            "images": [
+                {"path": str(p), "exists": ex}
+                for (_, p), ex in zip(r["image_jobs"], r["image_exists"])
+            ],
+        } for r in plan_rows]
+        print(json_mod.dumps(json_out, indent=2))
+    elif args.dry_run:
+        print(f"DRY RUN — would write to {out_dir}/ (force={args.force})")
+        for r in plan_rows:
+            md_tag = "[overwrite]" if r["md_exists"] and args.force else ("[skip]" if r["md_exists"] else "[new]")
+            print(f"  {md_tag} {r['md_path']}")
+            for (_, ipath), ex in zip(r["image_jobs"], r["image_exists"]):
+                itag = "[overwrite]" if ex and args.force else ("[skip]" if ex else "[new]")
+                print(f"    {itag} image: {ipath}")
+        if args.force:
+            print(f"\n{n_total} markdown file(s), {n_img_total} image(s) — all will be (re)written.")
+        else:
+            md_skip = sum(1 for r in plan_rows if r["md_exists"])
+            img_skip = sum(sum(r["image_exists"]) for r in plan_rows)
+            print(
+                f"\n{n_total} markdown file(s) ({md_skip} existing → skip), "
+                f"{n_img_total} image(s) ({img_skip} existing → skip)."
+            )
+        return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not args.json:
+        print(f"Downloading {n_total} post(s) ({n_img_total} image(s)) to {out_dir}/ (force={args.force})", flush=True)
+    md_n = md_skip = img_n = img_skip = img_fail = 0
+    width = len(str(n_total))
+    for i, r in enumerate(plan_rows, 1):
+        md_path: Path = r["md_path"]
+        if r["md_exists"] and not args.force:
+            md_skip += 1
+            md_status = "md skipped"
+        else:
+            md_path.write_text(_render_post_markdown(r["post"]))
+            md_n += 1
+            md_status = "md written"
+        img_count = len(r["image_jobs"])
+        img_done = img_skipped_this = 0
+        img_bytes = 0
+        for (url, ipath), ex in zip(r["image_jobs"], r["image_exists"]):
+            if ex and not args.force:
+                img_skip += 1
+                img_skipped_this += 1
+                continue
+            try:
+                resp = requests.get(url, timeout=30)
+                resp.raise_for_status()
+                ipath.write_bytes(resp.content)
+                img_n += 1
+                img_done += 1
+                img_bytes += len(resp.content)
+            except requests.RequestException as e:
+                print(f"  [{i:>{width}}/{n_total}] image FAIL {ipath.name}: {e}", file=sys.stderr, flush=True)
+                img_fail += 1
+        if not args.json:
+            parts = [md_status]
+            if img_count:
+                if img_done:
+                    parts.append(f"+{img_done} image ({img_bytes/1024:.0f} KB)")
+                if img_skipped_this:
+                    parts.append(f"{img_skipped_this} image skipped")
+            print(f"  [{i:>{width}}/{n_total}] {md_path.name}  ({', '.join(parts)})", flush=True)
+
+    summary = f"Done. Wrote {md_n} md, {img_n} image(s); skipped {md_skip} md, {img_skip} image(s)"
+    if img_fail:
+        summary += f"; {img_fail} image download(s) failed"
+    if not args.json:
+        print(summary)
+
+
 # ---------------------------------------------------------------------------
 # CLI parser
 # ---------------------------------------------------------------------------
@@ -812,6 +1254,7 @@ def build_parser() -> argparse.ArgumentParser:
     posts_p.add_argument("--status", help="Filter by status: scheduled, sent, draft, error (comma-separated)")
     posts_p.add_argument("--channel", help="Filter by channel ID, name, or name:service")
     posts_p.add_argument("--limit", type=_limit_type, default=20, metavar="N", help="Max posts to show, 1-100 (default: 20)")
+    posts_p.add_argument("--all", action="store_true", help="Fetch all posts (overrides --limit, paginates through everything)")
     posts_p.add_argument("--start", type=_date_type, metavar="DATE", help="Start date (ISO: 2026-03-01 or 2026-03-01T09:00:00Z)")
     posts_p.add_argument("--end", type=_date_type, metavar="DATE", help="End date (ISO: 2026-04-01 or 2026-04-01T00:00:00Z)")
     posts_p.add_argument("--sort", help="Sort field:direction, e.g. dueAt:asc, createdAt:desc (default: dueAt:desc)")
@@ -843,6 +1286,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     del_p.add_argument("post_id", help="Post ID to delete (find IDs via 'posts' command)")
 
+    edit_p = sub.add_parser(
+        "edit",
+        help="Edit an existing post by ID",
+        description="Update text, schedule, tags, or images of an existing post.\n"
+                    "Flags that are omitted leave the existing value untouched.\n\n"
+                    "Examples:\n"
+                    "  buffer_post edit 6994d4d0117e1583730cfa7b --text 'Updated copy'\n"
+                    "  buffer_post edit <id> --text-file new.txt --schedule 2026-04-01T14:00:00Z\n"
+                    "  buffer_post edit <id> --tags marketing,launch\n"
+                    "  buffer_post edit <id> --tags ''                # clear tags\n"
+                    "  buffer_post edit <id> --image new.jpg --image other.jpg\n"
+                    "  buffer_post edit <id> --no-images              # clear all images\n"
+                    "  buffer_post edit <id> --text 'preview only' --dry-run",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    edit_p.add_argument("post_id", help="Post ID to edit (find IDs via 'posts' command)")
+    edit_text_group = edit_p.add_mutually_exclusive_group()
+    edit_text_group.add_argument("--text", help="New inline text (omit to keep existing)")
+    edit_text_group.add_argument("--text-file", help="Path to file with new text (omit to keep existing)")
+    edit_p.add_argument("--schedule", help="'next', 'now', or ISO datetime; omit to keep current schedule")
+    edit_p.add_argument("--tags", help="Comma-separated tag names/IDs (replace all); pass empty string '' to clear; omit to keep existing")
+    edit_img_group = edit_p.add_mutually_exclusive_group()
+    edit_img_group.add_argument("--image", action="append", help="Replace images; repeat for multiple (omit to keep existing)")
+    edit_img_group.add_argument("--no-images", action="store_true", help="Remove all images from the post")
+    edit_p.add_argument("--dry-run", action="store_true", help="Preview the edit payload without sending")
+
     post_p = sub.add_parser(
         "post",
         help="Create or schedule a post",
@@ -871,6 +1340,44 @@ def build_parser() -> argparse.ArgumentParser:
     post_p.add_argument("--tags", help="Comma-separated tag names or IDs (e.g. marketing,launch)")
     post_p.add_argument("--dry-run", action="store_true", help="Preview the post payload without creating it")
 
+    dl_p = sub.add_parser(
+        "download",
+        help="Download posts as markdown files (and optionally images)",
+        description="Download matched posts to a local folder. Each post becomes a\n"
+                    "markdown file with YAML frontmatter. The filename is derived from\n"
+                    "--filename-pattern. With --include-images, attached images are\n"
+                    "downloaded alongside, extension taken from the API's mimeType\n"
+                    "(image/jpeg → .jpg, image/png → .png, etc.).\n\n"
+                    "Filename pattern tokens (case-sensitive, applied longest-first):\n"
+                    "  yyyy  4-digit UTC year of dueAt\n"
+                    "  mm    2-digit UTC month\n"
+                    "  dd    2-digit UTC day\n"
+                    "  HH    2-digit UTC hour (uppercase)\n"
+                    "  MM    2-digit UTC minute (uppercase — lowercase 'mm' means month)\n"
+                    "  {id}  Buffer post ID\n\n"
+                    "Examples:\n"
+                    "  buffer_post download --status scheduled --channel MyChannel --all --include-images --dry-run\n"
+                    "  buffer_post download --status scheduled --channel MyChannel --all --include-images\n"
+                    "  buffer_post download --status sent --filename-pattern yyyy-mm-dd_HH-MM",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    dl_p.add_argument("--status", help="Filter by status: scheduled, sent, draft, error (comma-separated)")
+    dl_p.add_argument("--channel", help="Filter by channel ID, name, or name:service")
+    dl_p.add_argument("--limit", type=_limit_type, default=20, metavar="N", help="Max posts to download, 1-100 (default: 20)")
+    dl_p.add_argument("--all", action="store_true", help="Fetch all matching posts (overrides --limit)")
+    dl_p.add_argument("--start", type=_date_type, metavar="DATE", help="Start date (ISO: 2026-03-01 or 2026-03-01T09:00:00Z)")
+    dl_p.add_argument("--end", type=_date_type, metavar="DATE", help="End date (ISO: 2026-04-01 or 2026-04-01T00:00:00Z)")
+    dl_p.add_argument("--sort", help="Sort field:direction, e.g. dueAt:asc (default server-side)")
+    dl_p.add_argument("--output-folder", default="posts/old", help="Destination directory (default: posts/old)")
+    dl_p.add_argument(
+        "--filename-pattern",
+        default="yyyymmdd_HHMM",
+        help="Case-sensitive tokens: yyyy mm(=month) dd HH(=hour) MM(=minute) {id} (default: yyyymmdd_HHMM)",
+    )
+    dl_p.add_argument("--include-images", action="store_true", help="Also download attached images")
+    dl_p.add_argument("--force", action="store_true", help="Overwrite existing files (default: skip files that already exist)")
+    dl_p.add_argument("--dry-run", action="store_true", help="Show planned writes without touching disk")
+
     return parser
 
 
@@ -890,6 +1397,8 @@ def main() -> None:
         "slots": cmd_slots,
         "delete": cmd_delete,
         "post": cmd_post,
+        "edit": cmd_edit,
+        "download": cmd_download,
     }
     dispatch[args.command](args)
 
