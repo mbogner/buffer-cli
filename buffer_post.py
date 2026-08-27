@@ -4,6 +4,7 @@
 import argparse
 import json as json_mod
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -41,6 +42,59 @@ def require_api_key():
 # ---------------------------------------------------------------------------
 
 
+# Latest `ratelimit` header values, keyed by policy name ("100-in-15min", ...).
+_RATE_LIMIT: dict[str, dict] = {}
+
+
+def _record_rate_limit(resp: "requests.Response") -> None:
+    """Remember the per-window quota from the `ratelimit` response header.
+
+    Buffer sends one header line per window; requests joins repeats with ", ":
+        "100-in-15min"; r=80; t=844, "250-in-1day"; r=168; t=85442, ...
+    """
+    raw = resp.headers.get("ratelimit") or resp.headers.get("RateLimit")
+    if not raw:
+        return
+    for policy, remaining, reset in re.findall(r'"([^"]+)";\s*r=(\d+);\s*t=(\d+)', raw):
+        _RATE_LIMIT[policy] = {"remaining": int(remaining), "reset": int(reset)}
+
+
+def rate_limit_summary() -> str:
+    """One-line headroom report, tightest window first. Empty before any call."""
+    if not _RATE_LIMIT:
+        return ""
+    ordered = sorted(_RATE_LIMIT.items(), key=lambda kv: kv[1]["reset"])
+    return "API quota left — " + ", ".join(f"{p}: {d['remaining']}" for p, d in ordered)
+
+
+def rate_limit_remaining() -> int | None:
+    """Smallest remaining count across all windows, or None if never called."""
+    if not _RATE_LIMIT:
+        return None
+    return min(d["remaining"] for d in _RATE_LIMIT.values())
+
+
+def _parse_retry_after(resp: "requests.Response") -> int:
+    """Seconds to wait after a 429. `Retry-After` is the documented header."""
+    raw = resp.headers.get("Retry-After") or resp.headers.get("retryAfter")
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 15
+
+
+def _rate_limit_window(resp: "requests.Response") -> str | None:
+    """Which limit window blew: `15m`, `24h` or `30d` (from extensions.window)."""
+    try:
+        for err in resp.json().get("errors") or []:
+            window = (err.get("extensions") or {}).get("window")
+            if window:
+                return str(window)
+    except ValueError:
+        pass
+    return None
+
+
 def graphql_request(query: str, variables: dict | None = None) -> dict:
     """Execute a GraphQL request with rate-limit retry."""
     require_api_key()
@@ -63,13 +117,21 @@ def graphql_request(query: str, variables: dict | None = None) -> dict:
             print("Error: Request to Buffer API timed out.", file=sys.stderr)
             sys.exit(1)
 
+        _record_rate_limit(resp)
+
         if resp.status_code == 429:
-            retry_after = int(resp.headers.get("retryAfter", resp.headers.get("Retry-After", 15)))
+            retry_after = _parse_retry_after(resp)
+            window = _rate_limit_window(resp)
+            scope = f" ({window} window)" if window else ""
             if attempt < max_retries:
-                print(f"Rate limited. Retrying in {retry_after}s...", file=sys.stderr)
+                print(f"Rate limited{scope}. Retrying in {retry_after}s...", file=sys.stderr)
                 time.sleep(retry_after)
                 continue
-            print("Error: Rate limit exceeded. Try again later.", file=sys.stderr)
+            print(
+                f"Error: Rate limit exceeded{scope}. Buffer enforces three windows: "
+                "100/15min, 250-500/24h and 3,000-15,000/30days.",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
         if resp.status_code in (401, 403):
@@ -187,6 +249,38 @@ def resolve_channel(identifier: str, channels: list[dict]) -> dict:
     sys.exit(1)
 
 
+def resolve_channels(identifier: str, channels: list[dict]) -> list[dict]:
+    """Resolve a comma-separated channel list to channel dicts, order preserved.
+
+    Each element accepts the same forms as resolve_channel(): ID, name,
+    displayName, or name:service. Duplicates are dropped.
+    """
+    seen: set[str] = set()
+    out: list[dict] = []
+    for raw in (part.strip() for part in identifier.split(",")):
+        if not raw:
+            continue
+        ch = resolve_channel(raw, channels)
+        if ch["id"] not in seen:
+            seen.add(ch["id"])
+            out.append(ch)
+    if not out:
+        print("Error: --channel was empty.", file=sys.stderr)
+        sys.exit(1)
+    return out
+
+
+def channel_slug(ch: dict) -> str:
+    """Filesystem-safe folder name for a channel: `name-service`.
+
+    The service suffix is required, not decorative — several channels can share
+    a display name (see the `name:service` disambiguation in the CLI).
+    """
+    name = ch.get("displayName") or ch.get("name") or ch.get("id", "")
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{name}-{ch.get('service', '')}".lower()).strip("-")
+    return slug or ch.get("id", "unknown")
+
+
 def fetch_tags_from_posts(org_id: str) -> list[dict]:
     """Collect unique tags from recent posts (scheduled + sent)."""
     tags_by_id: dict[str, dict] = {}
@@ -197,7 +291,7 @@ def fetch_tags_from_posts(org_id: str) -> list[dict]:
                 posts(input: $input, first: $first) {
                     edges {
                         node {
-                            tags { id name color }
+                            tags { id name color colorName }
                         }
                     }
                 }
@@ -285,19 +379,24 @@ def fetch_posts_filtered(
     org_id: str,
     *,
     status: list[str] | None = None,
-    channel_id: str | None = None,
+    channel_ids: list[str] | None = None,
     start: str | None = None,
     end: str | None = None,
     sort: str | None = None,
     limit: int | None = None,
     fetch_all: bool = False,
+    page_pause: float = 0.0,
 ) -> list[dict]:
-    """Paginated posts query — returns full node dicts including assets."""
+    """Paginated posts query — returns full node dicts including assets.
+
+    `page_pause` sleeps between pages to spread the request cost; each page is
+    one API call against the 15-min / daily / 30-day windows.
+    """
     filt: dict = {}
     if status:
         filt["status"] = status
-    if channel_id:
-        filt["channelIds"] = [channel_id]
+    if channel_ids:
+        filt["channelIds"] = list(channel_ids)
     if start or end:
         due_at: dict = {}
         if start:
@@ -362,6 +461,11 @@ def fetch_posts_filtered(
         cursor = page_info.get("endCursor")
         if not cursor:
             break
+        # Only pause if the next loop iteration will actually issue a request.
+        will_fetch_more = fetch_all or ((limit or 0) - len(results)) > 0
+        if page_pause and will_fetch_more:
+            print(f"  … fetched {len(results)} post(s), pausing {page_pause:g}s before the next page", file=sys.stderr, flush=True)
+            time.sleep(page_pause)
     return results
 
 
@@ -447,6 +551,23 @@ def upload_image(image_path: str) -> str:
         sys.exit(1)
 
 
+def build_assets(
+    image_urls: list[str] | None = None,
+    video_url: str | None = None,
+) -> list[dict]:
+    """Build the `assets` value for CreatePostInput / EditPostInput.
+
+    The schema field is `[AssetInput!]!`, where AssetInput is a @oneOf of
+    {image, video, document}. The old wrapper object AssetsInput
+    ({images: [...], videos: [...]}) was removed from the schema on
+    2026-05-12 — passing it now fails variable coercion.
+    """
+    assets: list[dict] = [{"image": {"url": u}} for u in (image_urls or [])]
+    if video_url:
+        assets.append({"video": {"url": video_url}})
+    return assets
+
+
 def create_post(
     channel_id: str,
     text: str,
@@ -467,11 +588,7 @@ def create_post(
         input_obj["dueAt"] = due_at
     if tag_ids:
         input_obj["tagIds"] = tag_ids
-    assets: dict = {}
-    if image_urls:
-        assets["images"] = [{"url": u} for u in image_urls]
-    if video_url:
-        assets["videos"] = [{"url": video_url}]
+    assets = build_assets(image_urls, video_url)
     if assets:
         input_obj["assets"] = assets
 
@@ -479,12 +596,9 @@ def create_post(
         """
         mutation CreatePost($input: CreatePostInput!) {
             createPost(input: $input) {
-                ... on PostActionSuccess {
-                    post { id text dueAt }
-                }
-                ... on MutationError {
-                    message
-                }
+                ... on PostActionSuccess { post { id text dueAt status } }
+                ... on MutationError { message }
+                ... on RestProxyError { code }
             }
         }
         """,
@@ -518,19 +632,15 @@ def update_post(
     if tag_ids is not None:
         input_obj["tagIds"] = tag_ids
     if image_urls is not None:
-        input_obj["assets"] = [{"image": {"url": u}} for u in image_urls]
+        input_obj["assets"] = build_assets(image_urls)
 
     data = graphql_request(
         """
         mutation EditPost($input: EditPostInput!) {
             editPost(input: $input) {
                 ... on PostActionSuccess { post { id text dueAt status } }
-                ... on NotFoundError { message }
-                ... on UnauthorizedError { message }
-                ... on UnexpectedError { message }
-                ... on InvalidInputError { message }
-                ... on LimitReachedError { message }
-                ... on RestProxyError { message code }
+                ... on MutationError { message }
+                ... on RestProxyError { code }
             }
         }
         """,
@@ -587,7 +697,7 @@ def cmd_tags(args: argparse.Namespace) -> None:
     print(header)
     print("-" * len(header))
     for t in tags:
-        print(f"{t['id']:<{id_w}}  {t.get('name', ''):<{name_w}}  {t.get('color', '')}")
+        print(f"{t['id']:<{id_w}}  {t.get('name', ''):<{name_w}}  {t.get('colorName') or t.get('color', '')}")
 
 
 def cmd_slots(args: argparse.Namespace) -> None:
@@ -626,12 +736,13 @@ def cmd_posts(args: argparse.Namespace) -> None:
     if args.channel:
         ch = resolve_channel(args.channel, channels)
         filt["channelIds"] = [ch["id"]]
-    if args.start or args.end:
+    start, end = resolve_date_range(args)
+    if start or end:
         due_at: dict = {}
-        if args.start:
-            due_at["start"] = args.start
-        if args.end:
-            due_at["end"] = args.end
+        if start:
+            due_at["start"] = start
+        if end:
+            due_at["end"] = end
         filt["dueAt"] = due_at
 
     # Channel lookup for display
@@ -757,7 +868,7 @@ def cmd_delete(args: argparse.Namespace) -> None:
         mutation DeletePost($input: DeletePostInput!) {
             deletePost(input: $input) {
                 ... on DeletePostSuccess { id }
-                ... on VoidMutationError { message }
+                ... on MutationError { message }
             }
         }
         """,
@@ -833,7 +944,7 @@ def cmd_post(args: argparse.Namespace) -> None:
     if args.channel.lower() == "all":
         targets = channels
     else:
-        targets = [resolve_channel(args.channel, channels)]
+        targets = resolve_channels(args.channel, channels)
 
     # Dry run — preview and exit
     if args.dry_run:
@@ -844,10 +955,9 @@ def cmd_post(args: argparse.Namespace) -> None:
                 preview["dueAt"] = due_at
             if tag_ids:
                 preview["tagIds"] = tag_ids
-            if image_urls:
-                preview["images"] = image_urls
-            if video_url:
-                preview["video"] = video_url
+            assets = build_assets(image_urls, video_url)
+            if assets:
+                preview["assets"] = assets
             print(json_mod.dumps(preview, indent=2))
         return
 
@@ -958,7 +1068,7 @@ def cmd_edit(args: argparse.Namespace) -> None:
             "dueAt": due_at,
             "text": new_text[:120] + ("..." if len(new_text) > 120 else ""),
             "tagIds": tag_ids,
-            "images": image_urls,
+            "assets": build_assets(image_urls),
         }
         print(json_mod.dumps(preview, indent=2))
         return
@@ -1043,43 +1153,65 @@ def _render_post_markdown(post: dict) -> str:
 
 def cmd_download(args: argparse.Namespace) -> None:
     _validate_filename_pattern(args.filename_pattern)
+    if args.batch_size < 0:
+        print("Error: --batch-size cannot be negative.", file=sys.stderr)
+        sys.exit(1)
+    if args.batch_pause < 0:
+        print("Error: --batch-pause cannot be negative.", file=sys.stderr)
+        sys.exit(1)
 
     org_id = get_organization_id()
     channels = fetch_channels(org_id)
-    ch_id = resolve_channel(args.channel, channels)["id"] if args.channel else None
+    selected = resolve_channels(args.channel, channels) if args.channel else channels
+    ch_ids = [c["id"] for c in selected] if args.channel else None
     status = [s.strip() for s in args.status.split(",")] if args.status else None
+    start, end = resolve_date_range(args)
 
     posts = fetch_posts_filtered(
         org_id,
         status=status,
-        channel_id=ch_id,
-        start=args.start,
-        end=args.end,
+        channel_ids=ch_ids,
+        start=start,
+        end=end,
         sort=args.sort,
         limit=None if args.all else args.limit,
         fetch_all=args.all,
+        page_pause=args.batch_pause if args.batch_size else 0.0,
     )
     if not posts:
         print("[]" if args.json else "No posts found.")
         return
 
-    out_dir = Path(args.output_folder)
+    root_dir = Path(args.output_folder)
+    ch_by_id = {c["id"]: c for c in channels}
     plan_rows: list[dict] = []
     for p in posts:
+        ch = ch_by_id.get(p.get("channelId") or "")
+        # A post can outlive its channel; fall back to the raw ID so it still lands somewhere.
+        slug = channel_slug(ch) if ch else (p.get("channelId") or "unknown-channel")
+        out_dir = root_dir / slug if args.per_channel else root_dir
         stem = _apply_filename_pattern(args.filename_pattern, p)
         md_path = out_dir / f"{stem}.md"
         image_jobs: list[tuple[str, Path]] = []
         if args.include_images:
             assets = [a for a in (p.get("assets") or []) if a.get("source")]
-            for idx, a in enumerate(assets):
+            for idx, a in enumerate(assets, 1):
+                # Always index, including the first: _1, _2, _3 sorts and reads
+                # consistently whether a post has one asset or five.
                 ext = _ext_from_mime(a.get("mimeType") or "")
-                suffix = "" if idx == 0 else f"_{idx + 1}"
-                image_jobs.append((a["source"], out_dir / f"{stem}{suffix}.{ext}"))
+                image_jobs.append((a["source"], out_dir / f"{stem}_{idx}.{ext}"))
         plan_rows.append({
             "post": p,
+            "channel": ch,
+            "channel_slug": slug,
             "md_path": md_path,
             "image_jobs": image_jobs,
         })
+
+    if args.per_channel:
+        # Stable sort by folder name: each channel is written, and reported, in one
+        # block, and the order does not depend on what order the API listed channels in.
+        plan_rows.sort(key=lambda r: r["channel_slug"])
 
     n_total = len(plan_rows)
     n_img_total = sum(len(r["image_jobs"]) for r in plan_rows)
@@ -1093,6 +1225,9 @@ def cmd_download(args: argparse.Namespace) -> None:
         json_out = [{
             "post_id": r["post"]["id"],
             "dueAt": r["post"].get("dueAt"),
+            "channel": (r["channel"] or {}).get("displayName") or (r["channel"] or {}).get("name"),
+            "channel_service": (r["channel"] or {}).get("service"),
+            "channel_slug": r["channel_slug"],
             "md_path": str(r["md_path"]),
             "md_exists": r["md_exists"],
             "images": [
@@ -1102,8 +1237,15 @@ def cmd_download(args: argparse.Namespace) -> None:
         } for r in plan_rows]
         print(json_mod.dumps(json_out, indent=2))
     elif args.dry_run:
-        print(f"DRY RUN — would write to {out_dir}/ (force={args.force})")
+        print(f"DRY RUN — would write to {root_dir}/ (force={args.force}, per-channel={args.per_channel})")
+        last_group = None
         for r in plan_rows:
+            if args.per_channel and r["channel_slug"] != last_group:
+                last_group = r["channel_slug"]
+                ch = r["channel"] or {}
+                label = ch.get("displayName") or ch.get("name") or r["channel_slug"]
+                n = sum(1 for x in plan_rows if x["channel_slug"] == last_group)
+                print(f"\n  {root_dir / last_group}/  — {label} ({ch.get('service', '?')}), {n} post(s)")
             md_tag = "[overwrite]" if r["md_exists"] and args.force else ("[skip]" if r["md_exists"] else "[new]")
             print(f"  {md_tag} {r['md_path']}")
             for (_, ipath), ex in zip(r["image_jobs"], r["image_exists"]):
@@ -1118,14 +1260,35 @@ def cmd_download(args: argparse.Namespace) -> None:
                 f"\n{n_total} markdown file(s) ({md_skip} existing → skip), "
                 f"{n_img_total} image(s) ({img_skip} existing → skip)."
             )
+        quota = rate_limit_summary()
+        if quota:
+            print(quota)
         return
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    for r in plan_rows:
+        r["md_path"].parent.mkdir(parents=True, exist_ok=True)
     if not args.json:
-        print(f"Downloading {n_total} post(s) ({n_img_total} image(s)) to {out_dir}/ (force={args.force})", flush=True)
+        n_folders = len({r["channel_slug"] for r in plan_rows}) if args.per_channel else 1
+        scope = f" across {n_folders} channel folder(s)" if args.per_channel else ""
+        print(
+            f"Downloading {n_total} post(s) ({n_img_total} image(s)) to {root_dir}/{scope} "
+            f"(force={args.force})",
+            flush=True,
+        )
     md_n = md_skip = img_n = img_skip = img_fail = 0
     width = len(str(n_total))
+    batch = args.batch_size or n_total
     for i, r in enumerate(plan_rows, 1):
+        # Pause between batches. Anything already on disk is skipped on the next run,
+        # so an interrupted download resumes where it stopped.
+        if args.batch_size and i > 1 and (i - 1) % batch == 0:
+            done_n = i - 1
+            print(
+                f"  — batch done ({done_n}/{n_total}), pausing {args.batch_pause:g}s. "
+                f"{rate_limit_summary() or 'quota unknown'}",
+                flush=True,
+            )
+            time.sleep(args.batch_pause)
         md_path: Path = r["md_path"]
         if r["md_exists"] and not args.force:
             md_skip += 1
@@ -1159,13 +1322,17 @@ def cmd_download(args: argparse.Namespace) -> None:
                     parts.append(f"+{img_done} image ({img_bytes/1024:.0f} KB)")
                 if img_skipped_this:
                     parts.append(f"{img_skipped_this} image skipped")
-            print(f"  [{i:>{width}}/{n_total}] {md_path.name}  ({', '.join(parts)})", flush=True)
+            label = f"{r['channel_slug']}/{md_path.name}" if args.per_channel else md_path.name
+            print(f"  [{i:>{width}}/{n_total}] {label}  ({', '.join(parts)})", flush=True)
 
     summary = f"Done. Wrote {md_n} md, {img_n} image(s); skipped {md_skip} md, {img_skip} image(s)"
     if img_fail:
         summary += f"; {img_fail} image download(s) failed"
     if not args.json:
         print(summary)
+        quota = rate_limit_summary()
+        if quota:
+            print(quota)
 
 
 # ---------------------------------------------------------------------------
@@ -1182,6 +1349,37 @@ def _date_type(value: str) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.isoformat()
+
+
+def _year_type(value: str) -> int:
+    """Argparse type for --year: a 4-digit calendar year."""
+    try:
+        year = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid year '{value}', expected e.g. 2026")
+    if not 1970 <= year <= 2999:
+        raise argparse.ArgumentTypeError(f"year {year} out of range (1970-2999)")
+    return year
+
+
+def resolve_date_range(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Return (start, end) for the dueAt filter, honouring --year.
+
+    Both bounds of the API's DateTimeComparator are **inclusive**, so a year ends at
+    23:59:59.999999 on 31 Dec — using the next 1 Jan would pull in a post scheduled
+    exactly at midnight.
+    """
+    year = getattr(args, "year", None)
+    if year is None:
+        return args.start, args.end
+    if args.start or args.end:
+        print("Error: --year cannot be combined with --start/--end.", file=sys.stderr)
+        sys.exit(1)
+    if year == 0:  # bare --year means the current UTC year
+        year = datetime.now(timezone.utc).year
+    start = datetime(year, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    end = datetime(year, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+    return start.isoformat(), end.isoformat()
 
 
 def _limit_type(value: str) -> int:
@@ -1257,6 +1455,7 @@ def build_parser() -> argparse.ArgumentParser:
     posts_p.add_argument("--all", action="store_true", help="Fetch all posts (overrides --limit, paginates through everything)")
     posts_p.add_argument("--start", type=_date_type, metavar="DATE", help="Start date (ISO: 2026-03-01 or 2026-03-01T09:00:00Z)")
     posts_p.add_argument("--end", type=_date_type, metavar="DATE", help="End date (ISO: 2026-04-01 or 2026-04-01T00:00:00Z)")
+    posts_p.add_argument("--year", type=_year_type, nargs="?", const=0, metavar="YYYY", help="Calendar year shortcut, e.g. --year 2026; bare --year means the current UTC year. Sets the full inclusive year range; cannot be combined with --start/--end")
     posts_p.add_argument("--sort", help="Sort field:direction, e.g. dueAt:asc, createdAt:desc (default: dueAt:desc)")
 
     slots_p = sub.add_parser(
@@ -1330,7 +1529,11 @@ def build_parser() -> argparse.ArgumentParser:
                     "  buffer_post post --channel all --text 'Launch!' --dry-run",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    post_p.add_argument("--channel", required=True, help="Channel ID, name, name:service, or 'all' for every channel")
+    post_p.add_argument(
+        "--channel",
+        required=True,
+        help="Channel ID, name, or name:service; comma-separated for several, or 'all' for every channel",
+    )
     text_group = post_p.add_mutually_exclusive_group(required=True)
     text_group.add_argument("--text-file", help="Path to .txt file containing the post body")
     text_group.add_argument("--text", help="Inline post text (use quotes for multi-word)")
@@ -1346,8 +1549,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Download matched posts to a local folder. Each post becomes a\n"
                     "markdown file with YAML frontmatter. The filename is derived from\n"
                     "--filename-pattern. With --include-images, attached images are\n"
-                    "downloaded alongside, extension taken from the API's mimeType\n"
-                    "(image/jpeg → .jpg, image/png → .png, etc.).\n\n"
+                    "downloaded alongside, sharing the markdown name and numbered from\n"
+                    "_1 in carousel order (20260814_1315_1.jpg, _2.jpg, ...). The\n"
+                    "extension comes from the API's mimeType (image/jpeg → .jpg,\n"
+                    "image/png → .png, etc.), falling back to .bin if unknown.\n\n"
                     "Filename pattern tokens (case-sensitive, applied longest-first):\n"
                     "  yyyy  4-digit UTC year of dueAt\n"
                     "  mm    2-digit UTC month\n"
@@ -1355,18 +1560,39 @@ def build_parser() -> argparse.ArgumentParser:
                     "  HH    2-digit UTC hour (uppercase)\n"
                     "  MM    2-digit UTC minute (uppercase — lowercase 'mm' means month)\n"
                     "  {id}  Buffer post ID\n\n"
+                    "With --per-channel each post is filed under a per-channel subfolder\n"
+                    "named '<channel>-<service>' (e.g. posts/old/openresearch-linkedin/).\n"
+                    "The service suffix matters: several channels can share a name.\n"
+                    "Without it every post lands flat in --output-folder, where two posts\n"
+                    "scheduled at the same time on different channels collide.\n\n"
+                    "--channel accepts a comma-separated list; omit it for every channel.\n\n"
+                    "Date range: --start/--end take ISO dates and are both inclusive.\n"
+                    "--year YYYY is a shortcut for a whole calendar year (bare --year = the\n"
+                    "current one); it sets the range itself, so it cannot be combined with\n"
+                    "--start/--end. The filter matches dueAt, so posts without a dueAt (most\n"
+                    "drafts) are not returned by any date-filtered run.\n\n"
+                    "Batching: --batch-size N pauses --batch-pause seconds every N posts,\n"
+                    "and also spaces out the API pages behind --all. Existing files are\n"
+                    "skipped unless --force, so an interrupted run resumes where it left\n"
+                    "off. Every run prints the remaining API quota per window.\n\n"
                     "Examples:\n"
                     "  buffer_post download --status scheduled --channel MyChannel --all --include-images --dry-run\n"
                     "  buffer_post download --status scheduled --channel MyChannel --all --include-images\n"
+                    "  buffer_post download --all --per-channel --include-images\n"
+                    "  buffer_post download --all --per-channel --channel 'OpenResearch:linkedin,OpenResearch:facebook'\n"
+                    "  buffer_post download --year --all --per-channel --include-images\n"
+                    "  buffer_post download --year 2025 --all --per-channel --include-images --batch-size 25\n"
+                    "  buffer_post download --all --per-channel --include-images --batch-size 25 --batch-pause 90\n"
                     "  buffer_post download --status sent --filename-pattern yyyy-mm-dd_HH-MM",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     dl_p.add_argument("--status", help="Filter by status: scheduled, sent, draft, error (comma-separated)")
-    dl_p.add_argument("--channel", help="Filter by channel ID, name, or name:service")
+    dl_p.add_argument("--channel", help="Channel ID, name, or name:service; comma-separated for several (default: all channels)")
     dl_p.add_argument("--limit", type=_limit_type, default=20, metavar="N", help="Max posts to download, 1-100 (default: 20)")
     dl_p.add_argument("--all", action="store_true", help="Fetch all matching posts (overrides --limit)")
     dl_p.add_argument("--start", type=_date_type, metavar="DATE", help="Start date (ISO: 2026-03-01 or 2026-03-01T09:00:00Z)")
     dl_p.add_argument("--end", type=_date_type, metavar="DATE", help="End date (ISO: 2026-04-01 or 2026-04-01T00:00:00Z)")
+    dl_p.add_argument("--year", type=_year_type, nargs="?", const=0, metavar="YYYY", help="Calendar year shortcut, e.g. --year 2026; bare --year means the current UTC year. Sets the full inclusive year range; cannot be combined with --start/--end")
     dl_p.add_argument("--sort", help="Sort field:direction, e.g. dueAt:asc (default server-side)")
     dl_p.add_argument("--output-folder", default="posts/old", help="Destination directory (default: posts/old)")
     dl_p.add_argument(
@@ -1374,6 +1600,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="yyyymmdd_HHMM",
         help="Case-sensitive tokens: yyyy mm(=month) dd HH(=hour) MM(=minute) {id} (default: yyyymmdd_HHMM)",
     )
+    dl_p.add_argument("--per-channel", action="store_true", help="File each post under <output-folder>/<channel>-<service>/ instead of one flat folder")
+    dl_p.add_argument("--batch-size", type=int, default=0, metavar="N", help="Process N posts, then pause --batch-pause seconds (default: 0, no batching)")
+    dl_p.add_argument("--batch-pause", type=float, default=60.0, metavar="SECS", help="Seconds to wait between batches and between API pages (default: 60)")
     dl_p.add_argument("--include-images", action="store_true", help="Also download attached images")
     dl_p.add_argument("--force", action="store_true", help="Overwrite existing files (default: skip files that already exist)")
     dl_p.add_argument("--dry-run", action="store_true", help="Show planned writes without touching disk")

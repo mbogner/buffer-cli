@@ -1,15 +1,35 @@
 # Buffer CLI — Project Guide
 
-## Overview
+Single-file Python CLI (`buffer_post.py`) for creating, editing, scheduling and archiving
+social media posts via the **Buffer GraphQL API**. No browser needed.
 
-Single-file Python CLI (`buffer_post.py`) for creating and scheduling social media posts via the **Buffer GraphQL API**. No browser needed.
+## Docs — load on demand
 
-## Tech Stack
+Detail lives under `docs/`, reached by plain links so it stays out of context until read.
 
-- Python 3.12+, single script (`buffer_post.py`)
-- Dependencies: see `requirements.txt`
-- CLI: `argparse` with subcommands
-- Env: `python3 -m venv .venv`, secrets in `.env`
+| Read | When |
+|------|------|
+| [docs/buffer-api-core.md](docs/buffer-api-core.md) | Touching `graphql_request()`, auth, retries, rate limits, pagination, or the error model. Also has the official-docs links + changelog. |
+| [docs/buffer-api-posts.md](docs/buffer-api-posts.md) | Writing or changing **any** GraphQL query or mutation payload — field lists, enums, asset/metadata/filter shapes, deprecations. |
+| [docs/testing.md](docs/testing.md) | Verifying a change. Smoke suite, the creates-nothing payload probe, schema-drift introspection. |
+| [docs/backlog.md](docs/backlog.md) | Planning a new feature — the unused API surface, ranked. |
+
+The Buffer schema moves weekly. Before changing a mutation, check the changelog
+(linked in `buffer-api-core.md`) or introspect — don't guess from memory.
+
+### Keep this split — maintenance rule
+
+This file is always in context; `docs/` is not. Protect that. New knowledge goes in a
+`docs/` chunk **by default** — append to whichever trigger already covers it.
+
+A line earns a place in CLAUDE.md only if it is needed on *almost every* task, or is a
+trap-warning preventing a concrete bug (one sentence; detail in `docs/`). The Invariants
+section is the model: state the rule, not the reasoning.
+
+**Soft budget ~100 lines.** Over it, or a section past a screen → extract a new `docs/`
+chunk and add a table row with a *when-to-read trigger*; a bare title won't make lazy
+loading work. Split chunks by task ("what does one job load together?"), not by taxonomy.
+Each fact lives in exactly one file. Never convert these links to `@` imports.
 
 ## Setup
 
@@ -17,67 +37,68 @@ Single-file Python CLI (`buffer_post.py`) for creating and scheduling social med
 python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
 ```
 
-`.env` requires `BUFFER_API_KEY` (get from https://publish.buffer.com/settings/api).
-Optional: `BUFFER_ORG_ID` to pin a specific organization.
+`.env` requires `BUFFER_API_KEY` (from https://publish.buffer.com/settings/api).
+Optional `BUFFER_ORG_ID` pins an organization; otherwise the first org with channels wins.
 
-## Buffer API — Key Constraints
+Python 3.12+, `argparse` subcommands, deps in `requirements.txt` (requests, python-dotenv).
 
-These were discovered during development and are important context:
-
-- **GraphQL only** — endpoint: `https://api.buffer.com`, POST with Bearer token
-- **No direct tags query** — tags are extracted from recent posts (scheduled + sent, 100 each). The `Tag` type has `id`, `name`, `color`, `isLocked`.
-- **No image upload endpoint** — the API only accepts image URLs in `assets.images[].url`. Local files are uploaded to `0x0.st` as a workaround.
-- **Organization ID required** for channels, posts, tags queries. Auto-detected: picks first org with channels, or use `BUFFER_ORG_ID`.
-- **Pagination max: 100 items** per request (enforced server-side for third-party clients).
-- **Rate limit: 100 requests / 15 minutes**. HTTP 429 with `retryAfter` header. The script retries up to 3 times.
-- **`createPost` mutation** — requires `channelId`, `schedulingType` (always `automatic`), `mode` (ShareMode enum: `addToQueue`, `shareNow`, `shareNext`, `customScheduled`), and optionally `dueAt`, `tagIds`, `assets`.
-- **`deletePost` mutation** — returns `DeletePostSuccess { id }` or `VoidMutationError { message }`.
-- **Asset type fields**: `id`, `type`, `mimeType`, `source` (the URL), `thumbnail`. Note: the field is `source`, NOT `url`.
-- **Channel `postingSchedule`**: array of `{ day, times: ["HH:MM"], paused }`. Used by `slots` command to compute free slots.
-
-## CLI Commands
+## CLI commands
 
 | Command | Purpose |
 |---------|---------|
 | `channels` | List connected social channels |
 | `tags` | List tags found on recent posts |
-| `posts` | List posts with filters (status, channel, date range, sort) and pagination |
+| `posts` | List posts with filters (status, channel, date range/`--year`, sort) and pagination |
 | `slots` | Show free scheduling slots for a channel |
-| `post` | Create/schedule a post (to one or all channels) |
+| `post` | Create/schedule a post (one channel, a comma-separated list, or `all`) |
+| `edit` | Update text, schedule, tags, or images of an existing post |
 | `delete` | Delete a post by ID |
+| `download` | Archive posts as markdown (+images), flat or in per-channel folders, batched |
 
 Global flags: `--json` (machine-readable output), `--api-key TOKEN` (override .env).
 
-## Key Design Decisions
+## Invariants — don't break these
 
-- **Channel disambiguation**: `name:service` syntax (e.g. `"OpenResearch:linkedin"`) because multiple channels can share a display name.
-- **Org ID caching**: `_cached_org_id` global avoids redundant API calls within a session.
-- **TTY-aware pagination**: `posts` command prompts interactively for next page, auto-continues when piped or `--json`.
-- **`--text` vs `--text-file`**: mutually exclusive group, one required. Inline text for quick posts.
-- **`--dry-run`**: previews the mutation payload as JSON without creating the post.
-- **Multiple images**: `--image` is `action="append"` for carousel support.
-- **Error handling**: distinct messages for 401/403, 429, GraphQL errors, MutationError. When posting to `all` channels, failures don't stop other channels.
+Each of these is load-bearing; the detail behind them is in `docs/`.
 
-## File Layout
+- **Assets go through `build_assets()`.** It is the only place that emits the
+  `[AssetInput!]!` shape (`[{image:{url}}, {video:{url}}]`). The old wrapper `AssetsInput`
+  (`{images:[], videos:[]}`) was deleted from the schema 2026-05-12 and now fails variable
+  coercion. Never hand-roll an asset payload.
+- **Every mutation spreads `... on MutationError { message }`** as a catch-all, so a new
+  error member doesn't break the client. `RestProxyError { code }` is spread separately —
+  `code` exists only there.
+- **Date filters use `DateTimeComparator`** (`dueAt: {start, end}`), never the deprecated
+  `startDate` / `endDate`.
+- **Asset URLs must be public, direct, HTTPS and stable until publish time.** There is no
+  upload endpoint. Local files get pushed to `0x0.st` first.
+- **Reading assets back uses `source`, not `url`.**
 
-```
-buffer_post.py     — the CLI tool (all logic in one file)
-requirements.txt   — requests, python-dotenv
-.env               — BUFFER_API_KEY (not committed)
-.gitignore         — .venv/, .env, __pycache__/, .claude/
-README.md          — user-facing docs with examples
-CLAUDE.md          — this file
-```
+## Design decisions
 
-## Testing
+- **Channel disambiguation**: `name:service` syntax (e.g. `"OpenResearch:linkedin"`) —
+  multiple channels can share a display name. `resolve_channels()` takes a comma-separated
+  list; `channel_slug()` turns a channel into a `name-service` folder name, and the service
+  suffix is load-bearing for the same reason.
+- **Date filters are inclusive on both ends** and match `dueAt` only. `--year` goes through
+  `resolve_date_range()`, shared by `posts` and `download` — don't reimplement the bounds.
+- **Skip-existing is the resume mechanism**: `download` skips files already on disk unless
+  `--force`, so an interrupted or rate-limited run resumes by re-running the same command.
+  Don't "optimise" that into an overwrite.
+- **Org ID caching**: `_cached_org_id` global avoids redundant API calls per session.
+- **TTY-aware pagination**: `posts` prompts for the next page interactively, auto-continues
+  when piped or `--json`.
+- **`--text` vs `--text-file`**: mutually exclusive; one required for `post`, both optional
+  for `edit` (omit to keep existing).
+- **`--dry-run`**: prints the payload that *would* be sent. Keep it in sync with the real
+  builder — a preview that lies is worse than none.
+- **Multiple images**: `--image` is `action="append"` for carousels. `edit --no-images` clears.
+- **Error handling**: distinct messages for 401/403, 429, GraphQL errors, MutationError.
+  Posting to `all` channels continues past a per-channel failure.
 
-All commands are tested against the live Buffer API. There are no unit tests — verify changes by running commands:
+## File layout
 
-```bash
-python buffer_post.py channels
-python buffer_post.py tags
-python buffer_post.py posts --status scheduled --limit 3
-python buffer_post.py slots --channel "OpenResearch:linkedin"
-python buffer_post.py post --channel "OpenResearch:linkedin" --text "test" --dry-run
-python buffer_post.py --json channels
-```
+`buffer_post.py` is the CLI. `watermark.py` is a standalone companion that composites a
+PNG onto downloaded images, filtering on the `yyyymmdd_HHMM` timestamp `download` writes
+into filenames — it needs Pillow and talks to no API. `docs/` holds the on-demand chunks
+above, `README.md` the user-facing examples, `.env` the API key (not committed).
